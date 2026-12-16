@@ -18,7 +18,8 @@ sys.path.append(str(Path(__file__).parents[1]))
 import airfrans as af
 from dataset import SDFDataset, subsample_dataset
 from src.utils_training import graph_outer_step
-from src.load_models import create_inr_instance, load_inr
+from src.load_models import create_inr_instance
+from geometry import encode_geometries
 
 
 @hydra.main(config_path=".", config_name="config_sdf.yaml")
@@ -141,6 +142,8 @@ def main(cfg: DictConfig) -> None:
                 torch.save(
                     {
                         "epoch": epoch,
+                        "cfg": OmegaConf.to_container(cfg, resolve=True),
+                        "coef_norm": train_dataset.coef_norm,
                         "inr_in": inr_model.state_dict(),
                         "alpha_in": alpha_in.detach().cpu(),
                         "optimizer": optimizer.state_dict(),
@@ -148,43 +151,13 @@ def main(cfg: DictConfig) -> None:
                     results_dir / "best_inr.pt"
                 )
 
-    # —── Extract & Save Modulations from best model ─────────────────────────
-    ckpt = torch.load(results_dir / "best_inr.pt", map_location=device)
-    inr_model = load_inr(ckpt["inr_in"], cfg, cfg.inr.input_dim, cfg.inr.output_dim, device=device)
-    inr_model.eval()
-
-    # train modulations
-    train_loader = DataLoader(train_ds, batch_size=1, shuffle=False)
-    train_mods = []
-    
-    for batch in train_loader:
-        batch = batch.to(device)
-        batch.modulations = torch.zeros(batch.num_graphs, cfg.inr.latent_dim, device=device)
-        out = graph_outer_step(inr_model, batch, cfg.optim.inner_steps, ckpt["alpha_in"].to(device), is_train=False)
-        train_mods.append(out["modulations"].detach().cpu().numpy())
-    train_mods = np.concatenate(train_mods, axis=0)
-
-    # test modulations
-    test_loader = DataLoader(test_ds, batch_size=1, shuffle=False)
-    test_mods = []
-    test_loss = 0.0
-    for batch in test_loader:
-        batch = batch.to(device)
-        batch.modulations = torch.zeros(batch.num_graphs, cfg.inr.latent_dim, device=device)
-        out = graph_outer_step(inr_model, batch, cfg.optim.inner_steps, ckpt["alpha_in"].to(device), is_train=False)
-        test_loss += out["loss"].item() * batch.num_graphs
-        test_mods.append(out["modulations"].detach().cpu().numpy())
-    test_mods = np.concatenate(test_mods, axis=0)
-    final_test_loss = test_loss / n_test
-    print('Final test loss:', final_test_loss)
-
+    # —── Extract & Save Modulations from best model (by case name) ─────────
     mod_dir = results_dir / 'modulations'
     mod_dir.mkdir(exist_ok=True)
-    np.savez(mod_dir / f"{cfg.dataset.task}_train_{cfg.inr.latent_dim}.npz",
-             train_modulations=train_mods)
-    np.savez(mod_dir / f"{cfg.dataset.task}_test_{cfg.inr.latent_dim}.npz",
-             val_modulations=test_mods)
-    print(f"Saved modulations: train {train_mods.shape}, test {test_mods.shape}")
+    for split, data, names in (('train', train_data, train_names), ('test', test_data, test_names)):
+        latents = encode_geometries(results_dir / "best_inr.pt", data, device=device)
+        np.savez(mod_dir / f"{cfg.dataset.task}_{split}_{cfg.inr.latent_dim}.npz", names=names, latents=latents)
+        print(f"Saved {split} modulations {latents.shape}")
 
     # —── Finish wandb
     wandb.finish()

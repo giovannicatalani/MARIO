@@ -18,6 +18,7 @@ import wandb
 import pyoche as pch
 from dataset import AirfransFlowDataset, subsample_dataset
 from src.utils_training import training_step
+from geometry import encode_geometries
 from torch.utils.data import Subset
 import airfrans as af
 
@@ -55,13 +56,14 @@ def main(cfg: DictConfig) -> None:
     
     train_data, train_names = af.dataset.load(root=cfg.dataset.root_path, task=cfg.dataset.task, train=True)
     test_data, test_names = af.dataset.load(root=cfg.dataset.root_path, task=cfg.dataset.task, train=False)  
-    train_latents = np.load(cfg.dataset.train_latents_path)
-    test_latents = np.load(cfg.dataset.test_latents_path)
+    # Geometry latents fitted by the trained SDF encoder, case by case
+    train_latents = encode_geometries(cfg.dataset.sdf_checkpoint, train_data, device=device)
+    test_latents = encode_geometries(cfg.dataset.sdf_checkpoint, test_data, device=device)
     # Create dataset instance
     train_dataset = AirfransFlowDataset(
         train_data,
         train_names,
-        geom_latents = train_latents['train_modulations'],
+        geom_latents = train_latents,
         mode         = 'train',
     )
     
@@ -71,7 +73,7 @@ def main(cfg: DictConfig) -> None:
     test_dataset = AirfransFlowDataset(
         test_data,
         test_names,
-        geom_latents = test_latents['val_modulations'],
+        geom_latents = test_latents,
         mode         = 'test',
         coef_norm    = coef_norm)
     
@@ -242,6 +244,7 @@ def main(cfg: DictConfig) -> None:
                 {
                     "cfg": cfg,
                     "epoch": step,
+                    "coef_norm": coef_norm,
                     "inr_in": inr_in.state_dict(),
                     "optimizer_inr_in": optimizer_in.state_dict(),
                 },
@@ -282,7 +285,7 @@ def main(cfg: DictConfig) -> None:
         'fields_pred':  all_field_preds,  
     }
 
-    save_path = os.path.join('/scratch/dmsm/gi.catalani/Airfrans/', f"{run_name}_predictions.pt")
+    save_path = os.path.join(results_directory, f"{run_name}_predictions.pt")
     torch.save(results, save_path)
     print(f"Saved predictions to {save_path}")
     return

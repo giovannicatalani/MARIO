@@ -1,0 +1,40 @@
+saved_model_path: null
+restart_training: false
+dataset:
+  root_path: null
+  task: scarce
+  sdf_checkpoint: ../sdf/best_inr.pt
+optim:
+  batch_size: 4
+  batch_size_val: null
+  lr_inr: 0.001
+  epochs: 2000
+  lr_mlp: 0.0001
+  weight_decay_mlp: 0
+  num_points: 16000
+inr:
+  model_type: ms_fourier_features
+  latent_dim: 10
+  in_dim: 6
+  out_dim: 4
+  out_scalar_dim: 0
+  depth: 6
+  hidden_dim: 256
+  w0: null
+  use_latent: true
+  modulate_scale: false
+  modulate_shift: true
+  hypernet_depth: 4
+  hypernet_width: 256
+  frequency_embedding: gaussian
+  include_input: true
+  scale:
+  - 0.5
+  num_frequencies: 64
+  max_frequencies: 8
+  base_frequency: 1.25
+  last_activation: null
+  loss_type: mse
+  add_cond_in: false
+  add_sdf_in: null
+  global_norm: false

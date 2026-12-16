@@ -13,3 +13,4 @@ trainings
 *.out
 *.slurm
 cd.
+*predictions.pt

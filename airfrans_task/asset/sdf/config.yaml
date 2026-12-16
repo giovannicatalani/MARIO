@@ -1,0 +1,44 @@
+dataset:
+  root_path: null
+  task: scarce
+inr:
+  activation: relu
+  add_cond_in: false
+  add_sdf_in: false
+  base_frequency: 1.25
+  depth: 5
+  frequency_embedding: gaussian
+  global_norm: false
+  hidden_dim: 256
+  hypernet_depth: 1
+  hypernet_width: 128
+  include_input: true
+  input_dim: 2
+  is_input: true
+  last_activation: null
+  latent_dim: 8
+  loss_type: mse
+  max_frequencies: 8
+  model_type: fourier_features
+  modulate_scale: false
+  modulate_shift: true
+  num_frequencies: 32
+  output_dim: 1
+  scale: 0.5
+  target_field: implicit_distance
+  task: full
+  use_latent: true
+  w0: null
+optim:
+  batch_size: 4
+  epochs: 1000
+  inner_steps: 3
+  lr_code: 0.01
+  lr_inr: 5.0e-05
+  meta_lr_code: 5.0e-05
+  num_points: 5000
+output_dir: null
+restart_training: false
+saved_model_path: null
+wandb:
+  project: airfrans_sdf

@@ -1,113 +1,71 @@
 import os
-import yaml
-import torch
-import numpy as np
-from pathlib import Path
-from omegaconf import OmegaConf
-from torch_geometric.loader import DataLoader
 import sys
+import glob
+import numpy as np
+import torch
+from pathlib import Path
+from scipy.stats import spearmanr
+from torch_geometric.loader import DataLoader
 sys.path.append(str(Path(__file__).parents[1]))
 import airfrans as af
 from dataset import AirfransFlowDataset
+from geometry import encode_geometries
 from src.load_models import load_inr
 
 
-def evaluate(run_dir, device="cuda"):
+def evaluate(run_dir, root_path=None, device="cuda"):
     """
-    Evaluate a pretrained INR model on both train and test datasets.
-
-    Args:
-        run_dir (str): Path to training run folder (must contain config.yaml and model checkpoint).
-        device (str): "cuda" or "cpu"
+    Evaluates a train.py run on the test split, on the full meshes, with the AirfRANS metrics (Bonnet et al. 2023):
+    MSE of the normalized u_x, u_y, p, nu_t and surface p, mean relative error of C_D and C_L and their Spearman
+    correlations. Everything is read from the checkpoint (config, normalization, SDF encoder path, relative to run_dir
+    when not absolute): the test geometry latents are fitted again by the SDF encoder. Predictions (physical units)
+    are saved in run_dir.
     """
+    ckpt_path = [f for f in glob.glob(os.path.join(run_dir, "*.pt")) if not f.endswith("predictions.pt")][0]
+    ckpt = torch.load(ckpt_path, map_location=device, weights_only=False)
+    cfg, coef_norm = ckpt["cfg"], ckpt["coef_norm"]
+    root_path = root_path or cfg.dataset.root_path
+    sdf_checkpoint = os.path.join(run_dir, cfg.dataset.sdf_checkpoint)  # relative paths are relative to run_dir
+    print(f"Checkpoint of epoch {ckpt['epoch']}")
 
-    # 1) Load config
-    cfg_path = os.path.join(run_dir, "config.yaml")
-    with open(cfg_path, "r") as f:
-        cfg_dict = yaml.safe_load(f)
-    cfg = OmegaConf.create(cfg_dict)
+    test_data, test_names = af.dataset.load(root=root_path, task=cfg.dataset.task, train=False)
+    latents = encode_geometries(sdf_checkpoint, test_data, device=device)
+    test_ds = AirfransFlowDataset(test_data, test_names, geom_latents=latents, mode="test", coef_norm=coef_norm)
+    model = load_inr(ckpt["inr_in"], cfg, cfg.inr.in_dim, cfg.inr.out_dim, device=device)
 
-    # 2) Load checkpoint
-    ckpt_files = [f for f in os.listdir(run_dir) if f.endswith(".pt")]
-    if not ckpt_files:
-        raise FileNotFoundError("No .pt checkpoint found in run directory")
-    ckpt_path = os.path.join(run_dir, ckpt_files[0])
-    checkpoint = torch.load(ckpt_path, map_location=device)
-    print(f"Loaded checkpoint from {ckpt_path}")
+    fields = ["Velocity-x", "Velocity-y", "Pressure", "Turbulent-viscosity"]
+    mean = np.array([coef_norm["output"]["mean"][f] for f in fields])
+    std = np.array([coef_norm["output"]["std"][f] for f in fields])
+    preds, mse, surf_mse, coefs = [], [], [], []
+    with torch.no_grad():
+        for graph, name in zip(DataLoader(test_ds, batch_size=1, shuffle=False), test_ds.data_names):
+            graph = graph.to(device)
+            pred = model.modulated_forward(graph.input, graph.cond[graph.batch])
+            err = ((pred - graph.output) ** 2).cpu().numpy()
+            mse.append(err.mean(0))
+            surf_mse.append(err[graph.is_airfoil.bool().cpu().numpy(), 2].mean())
 
-    # 3) Reload datasets
-    train_data, train_names = af.dataset.load(root=cfg.dataset.root_path, task=cfg.dataset.task, train=True)
-    test_data, test_names   = af.dataset.load(root=cfg.dataset.root_path, task=cfg.dataset.task, train=False)
+            field = pred.cpu().numpy().astype("float64") * std + mean
+            preds.append(field)
+            sim = af.Simulation(root=root_path, name=name)
+            sim.velocity, sim.pressure, sim.nu_t = field[:, :2], field[:, 2:3], field[:, 3:4]
+            (cd, *_), (cl, *_) = sim.force_coefficient()
+            (cd_true, *_), (cl_true, *_) = sim.force_coefficient(reference=True)
+            coefs.append([cd, cl, cd_true, cl_true])
 
-    train_latents = np.load(cfg.dataset.train_latents_path)
-    test_latents  = np.load(cfg.dataset.test_latents_path)
+    mse, coefs = np.mean(mse, 0), np.array(coefs)
+    rel = np.mean(np.abs(coefs[:, :2] - coefs[:, 2:]) / np.abs(coefs[:, 2:]), 0)
+    print("MSE (x1e-2)  u_x {:.3f}  u_y {:.3f}  p {:.3f}".format(*mse[:3] * 1e2))
+    print("MSE (x1e-1)  nu_t {:.3f}  p_surf {:.3f}".format(mse[3] * 10, np.mean(surf_mse) * 10))
+    print("C_D {:.3f}  C_L {:.3f}  rho_D {:.3f}  rho_L {:.3f}".format(
+        *rel, spearmanr(coefs[:, 0], coefs[:, 2])[0], spearmanr(coefs[:, 1], coefs[:, 3])[0]))
 
-    # Training dataset (to recompute coef_norm)
-    train_ds = AirfransFlowDataset(
-        train_data,
-        train_names,
-        geom_latents=train_latents["train_modulations"],
-        mode="train",
-    )
-    coef_norm = train_ds.coef_norm
-
-    # Test dataset (reuse train stats)
-    test_ds = AirfransFlowDataset(
-        test_data,
-        test_names,
-        geom_latents=test_latents["val_modulations"],
-        mode="test",
-        coef_norm=coef_norm,
-    )
-
-    # 4) Rebuild model and load weights
-    in_dim = cfg.inr.in_dim
-    out_dim = cfg.inr.out_dim
-    inr_model = load_inr(checkpoint["inr_in"], cfg, in_dim, out_dim, device=device)
-    inr_model.eval()
-
-    # Normalization parameters
-    out_mean = coef_norm["output"]["mean"]
-    out_std  = coef_norm["output"]["std"]
-    output_fields = ["Velocity-x", "Velocity-y", "Pressure", "Turbulent-viscosity"]
-    out_mean_array = np.array([out_mean[f] for f in output_fields])
-    out_std_array  = np.array([out_std[f] for f in output_fields])
-
-    # 5) Predict helper
-    def predict_dataset(dataset, split_name):
-        preds = []
-        loader = DataLoader(dataset, batch_size=1, shuffle=False)
-        with torch.no_grad():
-            for graph in loader:
-                graph = graph.to(device)
-                field_n = inr_model.modulated_forward(
-                    graph.input,
-                    graph.cond[graph.batch],
-                )
-                field_n = field_n.cpu().numpy()
-                field_unnorm = field_n * out_std_array + out_mean_array
-                preds.append(field_unnorm)
-        return preds
-
-    print("Predicting on training set...")
-    fields_train = predict_dataset(train_ds, "train")
-
-    print("Predicting on test set...")
-    fields_test = predict_dataset(test_ds, "test")
-
-    # 6) Save results
-    results = {
-        "fields_pred_train": fields_train,
-        "fields_pred_test": fields_test,
-    }
-    save_path = os.path.join('/scratch/dmsm/gi.catalani/Airfrans/', "predictions.pt")
-    torch.save(results, save_path)
+    save_path = os.path.join(run_dir, "test_predictions.pt")
+    torch.save({"names": test_ds.data_names, "fields_pred": preds}, save_path)
     print(f"Saved predictions to {save_path}")
 
 
 if __name__ == "__main__":
-    # Example usage: python evaluate.py /path/to/run_dir
-    import sys
-    run_dir = '/home/dmsm/gi.catalani/Projects/mario_challenge/airfrans_task/trainings/training_result_20250926-140207/'
-    device = "cuda" if torch.cuda.is_available() else "cpu"
-    evaluate(run_dir, device)
+    # python evaluate.py <run dir> [<dataset root>]
+    evaluate(sys.argv[1], sys.argv[2] if len(sys.argv) > 2 else None,
+             "cuda" if torch.cuda.is_available() else "cpu")
